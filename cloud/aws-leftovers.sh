@@ -67,8 +67,17 @@ kontroll() {
     return 0
 }
 
+checked=""
 for r in $REGIONS; do
     echo "== $r"
+    # Free plani kontol keelab AWS-i poliitika (SCP) osa regioone. Seal ei saa midagi luua, seega pole ka jääke.
+    if probe=$(aws --region "$r" ec2 describe-availability-zones --query 'AvailabilityZones[0].ZoneName' --output text 2>&1); then :; else
+        if grep -q 'service control policy' <<< "$probe"; then
+            echo "  INFO   regioon on sellel kontol keelatud, jääb vahele"
+            continue
+        fi
+    fi
+    checked="$checked $r"
     kontroll KULU "$r" "EC2 instants" ec2 describe-instances \
         --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
         --query 'Reservations[].Instances[].[InstanceId,State.Name,InstanceType,Tags[?Key==`Name`]|[0].Value]'
@@ -133,5 +142,5 @@ if [[ $found -gt 0 ]]; then
     echo "TULEMUS: leiti $found tasulist ressursitüüpi. Kustuta need ja käivita skript uuesti."
     exit 1
 fi
-echo "TULEMUS: tasulisi jääke pole (regioonid: $(echo "$REGIONS" | tr '\n' ' '))"
+echo "TULEMUS: tasulisi jääke pole (regioonid:${checked})"
 exit 0
