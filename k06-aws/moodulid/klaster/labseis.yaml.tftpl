@@ -1,0 +1,204 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${ns}
+---
+# Nginx: Kubernetese DNS vajab täisnime, lühinimi app01 töötab ainult Dockeris
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-conf
+  namespace: ${ns}
+data:
+  default.conf.template: |
+    resolver kube-dns.kube-system.svc.cluster.local valid=10s ipv6=off;
+    server {
+        listen 80;
+        location / {
+            set $app_upstream http://app01.${ns}.svc.cluster.local:8080;
+            proxy_pass $app_upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db-andmed
+  namespace: ${ns}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db01
+  namespace: ${ns}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: db01}
+  template:
+    metadata:
+      labels: {app: db01}
+    spec:
+      containers:
+        - name: mariadb
+          image: ghcr.io/${owner}/labori-seis-db:${tag}
+          env:
+            - {name: MARIADB_DATABASE, value: labseis}
+            - {name: MARIADB_USER, value: labseis}
+            - name: MARIADB_PASSWORD
+              valueFrom: {secretKeyRef: {name: labseis, key: DB_PASSWORD}}
+            - name: MARIADB_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: labseis, key: DB_ROOT_PASSWORD}}
+          ports: [{containerPort: 3306}]
+          readinessProbe:
+            exec: {command: ["healthcheck.sh", "--connect", "--innodb_initialized"]}
+            periodSeconds: 10
+          resources:
+            requests: {memory: 256Mi}
+          volumeMounts: [{name: andmed, mountPath: /var/lib/mysql}]
+      volumes:
+        - name: andmed
+          persistentVolumeClaim: {claimName: db-andmed}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db01, namespace: ${ns}}
+spec:
+  selector: {app: db01}
+  ports: [{port: 3306}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mc01, namespace: ${ns}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: mc01}}
+  template:
+    metadata: {labels: {app: mc01}}
+    spec:
+      containers:
+        - name: memcached
+          image: memcached:1.6-alpine
+          ports: [{containerPort: 11211}]
+          resources:
+            requests: {memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mc01, namespace: ${ns}}
+spec:
+  selector: {app: mc01}
+  ports: [{port: 11211}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rmq01, namespace: ${ns}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rmq01}}
+  template:
+    metadata: {labels: {app: rmq01}}
+    spec:
+      securityContext:
+        fsGroup: 999
+      volumes:
+        - name: andmed
+          emptyDir: {}
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.1-management-alpine
+          env:
+            - {name: RABBITMQ_DEFAULT_USER, value: labseis}
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom: {secretKeyRef: {name: labseis, key: RABBITMQ_PASSWORD}}
+          ports: [{containerPort: 5672}]
+          readinessProbe:
+            exec: {command: ["rabbitmq-diagnostics", "-q", "ping"]}
+            periodSeconds: 15
+            timeoutSeconds: 10
+          resources:
+            requests: {memory: 192Mi}
+          volumeMounts: [{name: andmed, mountPath: /var/lib/rabbitmq}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rmq01, namespace: ${ns}}
+spec:
+  selector: {app: rmq01}
+  ports: [{port: 5672}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: app01, namespace: ${ns}}
+spec:
+  replicas: ${replicas}
+  selector: {matchLabels: {app: app01}}
+  template:
+    metadata: {labels: {app: app01}}
+    spec:
+      containers:
+        - name: tomcat
+          image: ghcr.io/${owner}/labori-seis-app:${tag}
+          env:
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: labseis, key: DB_PASSWORD}}
+            - name: RABBITMQ_PASSWORD
+              valueFrom: {secretKeyRef: {name: labseis, key: RABBITMQ_PASSWORD}}
+            - name: TEACHER_TOKEN
+              valueFrom: {secretKeyRef: {name: labseis, key: TEACHER_TOKEN}}
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            periodSeconds: 10
+          # liveness kontrollib ainult protsessi: sõltuvuse rike ei tohi rakendust tappa
+          livenessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 90
+            periodSeconds: 20
+          resources:
+            requests: {memory: 384Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: app01, namespace: ${ns}}
+spec:
+  selector: {app: app01}
+  ports: [{port: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web01, namespace: ${ns}}
+spec:
+  replicas: ${replicas}
+  selector: {matchLabels: {app: web01}}
+  template:
+    metadata: {labels: {app: web01}}
+    spec:
+      containers:
+        - name: nginx
+          image: ghcr.io/${owner}/labori-seis-web:${tag}
+          ports: [{containerPort: 80}]
+          readinessProbe:
+            httpGet: {path: /health, port: 80}
+            periodSeconds: 10
+          volumeMounts: [{name: conf, mountPath: /etc/nginx/templates}]
+      volumes:
+        - name: conf
+          configMap: {name: web-conf}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web01, namespace: ${ns}}
+spec:
+  type: NodePort
+  selector: {app: web01}
+  ports: [{port: 80, nodePort: ${nodeport}}]

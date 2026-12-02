@@ -44,3 +44,6 @@ crash.*.log
 
 # Pilve kodutöö
 cloud/k04-aws/inventory-aws.ini
+
+# K6 Terragrunt
+.terragrunt-cache/
