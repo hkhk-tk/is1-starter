@@ -492,7 +492,7 @@ k05/argocd)
     pass "boonus: Argo CD Application olemas" ;;
 
 # ---------- K6 AWS käsurealt ----------
-# Kohustuslik 100 p: files 20, fmt 10, validate 20, secrets 15, resources 15, logid 20.
+# Kohustuslik 100 p: files 10, secrets 15, fmt 10, validate 10, terragrunt 15, klaster 10, ci 10, skann 10, logid 10.
 # K6: Terragrunt + OpenTofu, AWS-i klaster. Taristut autograder ei näe: olek tuleb logid/*.txt failidest.
 k06/files)
     need_files k06-aws/root.hcl k06-aws/live/klaster/terragrunt.hcl k06-aws/moodulid/klaster/main.tf
@@ -544,7 +544,7 @@ k06/klaster)
     grep -q 'resource "aws_key_pair"' <<< "$code" && fail "SSH-võti on alles: haldus käib SSM-iga, võtmepaari pole vaja"
     grep -Eq 'from_port *= *22' <<< "$code" && fail "port 22 on avatud: haldus käib SSM-iga"
     grep -q 'topologySpreadConstraints' k06-aws/moodulid/klaster/labseis.yaml.tftpl \
-        || fail "koopiad võivad olla samal masinal: lisa topologySpreadConstraints (rikkekatse, osa 7)"
+        || fail "koopiad võivad olla samal masinal: lisa topologySpreadConstraints (rikkekatse, osa 8)"
     pass "koormusjaotur, SSM ilma SSH-ta, koopiad eri masinatel" ;;
 k06/ci)
     wf=.github/workflows/k06-ci.yml
@@ -555,11 +555,25 @@ k06/ci)
     grep -q 'fmt' <<< "$code" || fail "$wf: vormingu kontroll puudub"
     grep -q 'validate' <<< "$code" || fail "$wf: validate puudub"
     pass "töövoog kontrollib koodi" ;;
+k06/skann)
+    wf=.github/workflows/k06-ci.yml
+    need_files "$wf" k06-aws/.checkov.yaml k06-aws/moodulid/klaster/main.tf
+    git ls-files --error-unmatch k06-aws/.checkov.yaml > /dev/null 2>&1 || fail "k06-aws/.checkov.yaml ei ole Gitis (git add)"
+    grep -v '^\s*#' "$wf" | grep -q 'checkov' || fail "$wf: Checkovi samm puudub (osa 9.3)"
+    skip=$(grep -E '^\s*-\s*CKV' k06-aws/.checkov.yaml || true)
+    [[ -n "$skip" ]] || fail ".checkov.yaml: skip-check loend puudub"
+    ilma=$(grep -Ev '#\s*\S' <<< "$skip" || true)
+    [[ -z "$ilma" ]] || fail ".checkov.yaml: igal erandil peab olema põhjus kommentaarina (# …): $(tr -s ' \n' ' ' <<< "$ilma")"
+    grep -Eq 'CKV_AWS_(8|79)\b' <<< "$skip" && fail ".checkov.yaml: CKV_AWS_8 ja CKV_AWS_79 tuleb koodis parandada, mitte erandiks panna"
+    code=$(grep -hv '^\s*#' k06-aws/moodulid/klaster/*.tf)
+    [[ $(grep -Ec 'encrypted *= *true' <<< "$code") -ge 2 ]] || fail "main.tf: masinate ketas ei ole krüpteeritud (root_block_device, encrypted = true)"
+    [[ $(grep -Ec 'http_tokens *= *"required"' <<< "$code") -ge 2 ]] || fail "main.tf: metaandmed ilma tokenita lubatud (metadata_options, http_tokens = \"required\")"
+    pass "turvaskänn konveieris, kaks viga parandatud, erandid põhjendatud" ;;
 k06/logid)
     need_files k06-aws/logid/klaster.txt k06-aws/logid/koristus.txt
     n=$(grep -c '"status":"UP"' k06-aws/logid/klaster.txt || true)
     [[ "${n:-0}" -ge 2 ]] || fail "logid/klaster.txt: vaja tootmise ja staging'u /health vastust, kus status UP (osa 6)"
-    grep -q 'tasulisi jääke pole' k06-aws/logid/koristus.txt || fail "logid/koristus.txt: koristuse tulemus puudub (osa 9)"
+    grep -q 'tasulisi jääke pole' k06-aws/logid/koristus.txt || fail "logid/koristus.txt: koristuse tulemus puudub (osa 10)"
     pass "klaster töötas kahes keskkonnas, koristus tehtud" ;;
 k06/alus)
     need_files k06-aws/live/alus/terragrunt.hcl k06-aws/moodulid/alus/main.tf
