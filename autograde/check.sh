@@ -491,61 +491,103 @@ k05/argocd)
     grep -q 'k05-k8s' k05-k8s/argocd/application.yaml || fail "application.yaml: path peab olema k05-k8s"
     pass "boonus: Argo CD Application olemas" ;;
 
-# ---------- K6 AWS käsurealt ----------
+# ---------- K6 pilv: AWS (k06-aws) või Google Cloud (k06-gcp) ----------
 # Kohustuslik 100 p: files 10, secrets 15, fmt 10, validate 10, terragrunt 15, klaster 10, ci 10, skann 10, logid 10.
-# K6: Terragrunt + OpenTofu, AWS-i klaster. Taristut autograder ei näe: olek tuleb logid/*.txt failidest.
+# K6: Terragrunt + OpenTofu, klaster pilves. Taristut autograder ei näe: olek tuleb logid/*.txt failidest.
+# Kaust P6 on k06-gcp, kui seal on root.hcl ja k06-aws-is seda pole. Muidu k06-aws.
+k06/*)
+    P6=k06-aws; PILV=aws
+    if [[ -f k06-gcp/root.hcl && ! -f k06-aws/root.hcl ]]; then P6=k06-gcp; PILV=gcp; fi
+    ;;&
 k06/files)
-    need_files k06-aws/root.hcl k06-aws/live/klaster/terragrunt.hcl k06-aws/moodulid/klaster/main.tf
-    tracked=$(git ls-files k06-aws)
-    [[ -n "$tracked" ]] || fail "k06-aws/ failid ei ole Gitis (git add)"
+    need_files "$P6/root.hcl" "$P6/live/klaster/terragrunt.hcl" "$P6/moodulid/klaster/main.tf"
+    tracked=$(git ls-files "$P6")
+    [[ -n "$tracked" ]] || fail "$P6/ failid ei ole Gitis (git add)"
     bad=$(grep -E '\.tfstate|(^|/)terraform\.tfvars$|\.auto\.tfvars$|(^|/)\.terraform/|\.terragrunt-cache/|\.tfplan$' <<< "$tracked" || true)
     [[ -z "$bad" ]] || fail "need ei tohi olla Gitis: $(tr '\n' ' ' <<< "$bad")(git rm --cached …)"
     pass "root.hcl, live/klaster ja moodul Gitis, state ja vahemälu väljas" ;;
 k06/secrets)
-    need_files k06-aws/root.hcl k06-aws/moodulid/klaster/main.tf
-    mapfile -t tracked < <(git ls-files k06-aws .github)
-    [[ ${#tracked[@]} -gt 0 ]] || fail "k06-aws/ failid ei ole Gitis"
+    need_files "$P6/root.hcl" "$P6/moodulid/klaster/main.tf"
+    mapfile -t tracked < <(git ls-files "$P6" .github)
+    [[ ${#tracked[@]} -gt 0 ]] || fail "$P6/ failid ei ole Gitis"
     if grep -lE '(AKIA|ASIA)[A-Z0-9]{16}' "${tracked[@]}" 2> /dev/null | grep -q .; then fail "AWS-i võti on Gitis: kustuta võti ja eemalda fail"; fi
     if grep -l 'PRIVATE KEY' "${tracked[@]}" 2> /dev/null | grep -q .; then fail "privaatvõti on Gitis"; fi
-    code=$(cat k06-aws/moodulid/*/*.tf k06-aws/root.hcl 2> /dev/null | grep -v '^\s*#')
+    if grep -lE '"type" *: *"service_account"' "${tracked[@]}" 2> /dev/null | grep -q .; then fail "Google'i teenusekonto võtmefail on Gitis: kustuta võti ja eemalda fail"; fi
+    code=$(cat "$P6"/moodulid/*/*.tf "$P6/root.hcl" 2> /dev/null | grep -v '^\s*#')
     grep -Eq '(access_key|secret_key) *=' <<< "$code" && fail "providerisse on kirjutatud võti: kasuta aws login'it"
+    grep -Eq '^\s*credentials *=' <<< "$code" && fail "providerisse on kirjutatud võtmefail: kasuta gcloud auth application-default login"
     grep -Eiq '(db_|rabbitmq_|root_)?password *= *"[^"$]' <<< "$code" && fail "parool on koodis või state'is: paroolid luuakse klastris (server.sh)"
     pass "võtmeid ega paroole Gitis pole" ;;
 k06/fmt)
-    need_files k06-aws/moodulid/klaster/main.tf
+    need_files "$P6/moodulid/klaster/main.tf"
     tool tofu
-    tofu fmt -check -recursive k06-aws/moodulid || fail "tofu fmt -check: vorminda (tofu fmt -recursive k06-aws/moodulid)"
+    tofu fmt -check -recursive "$P6/moodulid" || fail "tofu fmt -check: vorminda (tofu fmt -recursive $P6/moodulid)"
     pass "moodulid vormindatud" ;;
 k06/validate)
-    need_files k06-aws/moodulid/klaster/main.tf
+    need_files "$P6/moodulid/klaster/main.tf"
     tool tofu
-    for m in k06-aws/moodulid/*/; do
+    for m in "$P6"/moodulid/*/; do
         [[ -f "$m/main.tf" ]] || continue
         tofu -chdir="$m" init -backend=false -input=false > /dev/null || fail "tofu init kukkus kaustas $m"
         tofu -chdir="$m" validate > /dev/null || fail "tofu validate kukkus kaustas $m (käivita ise: tofu -chdir=$m validate)"
     done
     pass "kõik moodulid valideeruvad" ;;
 k06/terragrunt)
-    r=$(grep -v '^\s*#' k06-aws/root.hcl)
+    need_files "$P6/root.hcl" "$P6/live/klaster/terragrunt.hcl"
+    r=$(grep -v '^\s*#' "$P6/root.hcl")
     grep -q 'remote_state' <<< "$r" || fail "root.hcl: remote_state plokk puudub"
-    grep -Eq 'backend *= *"s3"' <<< "$r" || fail "root.hcl: state peab olema S3-s"
-    grep -Eq 'use_lockfile *= *true' <<< "$r" || fail "root.hcl: lukk puudub (use_lockfile = true)"
-    grep -Eq 'encrypt *= *true' <<< "$r" || fail "root.hcl: state ei ole krüpteeritud (encrypt = true)"
-    t=$(grep -v '^\s*#' k06-aws/live/klaster/terragrunt.hcl)
+    if [[ "$PILV" == gcp ]]; then
+        grep -Eq 'backend *= *"gcs"' <<< "$r" || fail "root.hcl: state peab olema Cloud Storage'is (backend = \"gcs\")"
+        grep -Eq 'bucket *= *"' <<< "$r" || fail "root.hcl: hoidla nimi puudub (bucket)"
+        grep -q 'path_relative_to_include' <<< "$r" || fail "root.hcl: iga keskkond vajab oma state'i (prefix = path_relative_to_include())"
+        hoidla="Cloud Storage state, lukk on seal vaikimisi"
+    else
+        grep -Eq 'backend *= *"s3"' <<< "$r" || fail "root.hcl: state peab olema S3-s"
+        grep -Eq 'use_lockfile *= *true' <<< "$r" || fail "root.hcl: lukk puudub (use_lockfile = true)"
+        grep -Eq 'encrypt *= *true' <<< "$r" || fail "root.hcl: state ei ole krüpteeritud (encrypt = true)"
+        hoidla="S3 state lukuga"
+    fi
+    t=$(grep -v '^\s*#' "$P6/live/klaster/terragrunt.hcl")
     grep -q 'find_in_parent_folders' <<< "$t" || fail "live/klaster: include root.hcl puudub"
     grep -q 'moodulid/klaster' <<< "$t" || fail "live/klaster: source peab olema moodulid/klaster"
     grep -q 'inputs' <<< "$t" || fail "live/klaster: inputs puudub"
-    pass "Terragrunt: S3 state lukuga, klaster moodulist" ;;
+    pass "Terragrunt: $hoidla, klaster moodulist" ;;
 k06/klaster)
-    code=$(grep -hv '^\s*#' k06-aws/moodulid/klaster/*.tf)
-    grep -q 'resource "aws_lb"' <<< "$code" || fail "koormusjaotur (aws_lb) puudub"
-    grep -q 'iam_instance_profile' <<< "$code" || fail "masinatel puudub roll: SSM vajab iam_instance_profile"
-    grep -q 'AmazonSSMManagedInstanceCore' <<< "$code" || fail "SSM-i õigus puudub (AmazonSSMManagedInstanceCore)"
-    grep -q 'resource "aws_key_pair"' <<< "$code" && fail "SSH-võti on alles: haldus käib SSM-iga, võtmepaari pole vaja"
-    grep -Eq 'from_port *= *22' <<< "$code" && fail "port 22 on avatud: haldus käib SSM-iga"
-    grep -q 'topologySpreadConstraints' k06-aws/moodulid/klaster/labseis.yaml.tftpl \
+    need_files "$P6/moodulid/klaster/main.tf" "$P6/moodulid/klaster/labseis.yaml.tftpl"
+    code=$(grep -hv '^\s*#' "$P6"/moodulid/klaster/*.tf)
+    if [[ "$PILV" == gcp ]]; then
+        grep -Eq 'resource "google_compute_(global_)?forwarding_rule"' <<< "$code" || fail "koormusjaotur puudub (google_compute_global_forwarding_rule)"
+        grep -q 'resource "google_compute_health_check"' <<< "$code" || fail "koormusjaoturil puudub tervisekontroll (google_compute_health_check)"
+        grep -q 'resource "google_service_account"' <<< "$code" || fail "masinatel puudub oma teenusekonto (google_service_account)"
+        grep -Eq '(^|[^a-z-])ssh-keys' <<< "$code" && fail "SSH-võti on masina metaandmetes: haldus käib IAP-tunneliga, võtit pole vaja"
+        tool python3
+        lahti=$(python3 - "$P6"/moodulid/klaster/*.tf <<'PY'
+import re, sys
+kood = "\n".join(open(f).read() for f in sys.argv[1:])
+kood = re.sub(r"(?m)^\s*#.*$", "", kood)
+for m in re.finditer(r'resource "google_compute_firewall" "([^"]+)" \{(.*?)\n\}', kood, re.S):
+    nimi, sisu = m.groups()
+    if re.search(r'direction\s*=\s*"EGRESS"', sisu):
+        continue
+    pordid = " ".join(re.findall(r"ports\s*=\s*\[([^\]]*)\]", sisu))
+    ssh = re.search(r'"22"', pordid) or any(int(a) <= 22 <= int(b) for a, b in re.findall(r'"(\d+)-(\d+)"', pordid))
+    if ssh and "0.0.0.0/0" in sisu:
+        print(nimi)
+PY
+        )
+        [[ -z "$lahti" ]] || fail "port 22 on avatud kogu internetile (tulemüüri reegel $(tr '\n' ' ' <<< "$lahti")): haldus käib IAP-tunneliga"
+        haldus="haldus ilma avatud SSH-ta"
+    else
+        grep -q 'resource "aws_lb"' <<< "$code" || fail "koormusjaotur (aws_lb) puudub"
+        grep -q 'iam_instance_profile' <<< "$code" || fail "masinatel puudub roll: SSM vajab iam_instance_profile"
+        grep -q 'AmazonSSMManagedInstanceCore' <<< "$code" || fail "SSM-i õigus puudub (AmazonSSMManagedInstanceCore)"
+        grep -q 'resource "aws_key_pair"' <<< "$code" && fail "SSH-võti on alles: haldus käib SSM-iga, võtmepaari pole vaja"
+        grep -Eq 'from_port *= *22' <<< "$code" && fail "port 22 on avatud: haldus käib SSM-iga"
+        haldus="SSM ilma SSH-ta"
+    fi
+    grep -q 'topologySpreadConstraints' "$P6/moodulid/klaster/labseis.yaml.tftpl" \
         || fail "koopiad võivad olla samal masinal: lisa topologySpreadConstraints (rikkekatse, osa 8)"
-    pass "koormusjaotur, SSM ilma SSH-ta, koopiad eri masinatel" ;;
+    pass "koormusjaotur, $haldus, koopiad eri masinatel" ;;
 k06/ci)
     wf=.github/workflows/k06-ci.yml
     need_files "$wf"
@@ -557,25 +599,32 @@ k06/ci)
     pass "töövoog kontrollib koodi" ;;
 k06/skann)
     wf=.github/workflows/k06-ci.yml
-    need_files "$wf" k06-aws/.checkov.yaml k06-aws/moodulid/klaster/main.tf
-    git ls-files --error-unmatch k06-aws/.checkov.yaml > /dev/null 2>&1 || fail "k06-aws/.checkov.yaml ei ole Gitis (git add)"
+    need_files "$wf" "$P6/.checkov.yaml" "$P6/moodulid/klaster/main.tf"
+    git ls-files --error-unmatch "$P6/.checkov.yaml" > /dev/null 2>&1 || fail "$P6/.checkov.yaml ei ole Gitis (git add)"
     grep -v '^\s*#' "$wf" | grep -q 'checkov' || fail "$wf: Checkovi samm puudub (osa 9.3)"
-    skip=$(grep -E '^\s*-\s*CKV' k06-aws/.checkov.yaml || true)
+    skip=$(grep -E '^\s*-\s*CKV' "$P6/.checkov.yaml" || true)
     [[ -n "$skip" ]] || fail ".checkov.yaml: skip-check loend puudub"
     ilma=$(grep -Ev '#\s*\S' <<< "$skip" || true)
     [[ -z "$ilma" ]] || fail ".checkov.yaml: igal erandil peab olema põhjus kommentaarina (# …): $(tr -s ' \n' ' ' <<< "$ilma")"
-    grep -Eq 'CKV_AWS_(8|79)\b' <<< "$skip" && fail ".checkov.yaml: CKV_AWS_8 ja CKV_AWS_79 tuleb koodis parandada, mitte erandiks panna"
-    code=$(grep -hv '^\s*#' k06-aws/moodulid/klaster/*.tf)
-    [[ $(grep -Ec 'encrypted *= *true' <<< "$code") -ge 2 ]] || fail "main.tf: masinate ketas ei ole krüpteeritud (root_block_device, encrypted = true)"
-    [[ $(grep -Ec 'http_tokens *= *"required"' <<< "$code") -ge 2 ]] || fail "main.tf: metaandmed ilma tokenita lubatud (metadata_options, http_tokens = \"required\")"
+    code=$(grep -hv '^\s*#' "$P6"/moodulid/klaster/*.tf)
+    if [[ "$PILV" == gcp ]]; then
+        grep -Eq 'CKV_GCP_(32|39)\b' <<< "$skip" && fail ".checkov.yaml: CKV_GCP_32 ja CKV_GCP_39 tuleb koodis parandada, mitte erandiks panna"
+        [[ $(grep -Ec 'block-project-ssh-keys' <<< "$code") -ge 2 ]] || fail "main.tf: projekti SSH-võtmed ei ole masinatel keelatud (metadata, block-project-ssh-keys = true)"
+        [[ $(grep -Ec 'shielded_instance_config' <<< "$code") -ge 2 ]] || fail "main.tf: masinatel puudub Shielded VM (shielded_instance_config)"
+    else
+        grep -Eq 'CKV_AWS_(8|79)\b' <<< "$skip" && fail ".checkov.yaml: CKV_AWS_8 ja CKV_AWS_79 tuleb koodis parandada, mitte erandiks panna"
+        [[ $(grep -Ec 'encrypted *= *true' <<< "$code") -ge 2 ]] || fail "main.tf: masinate ketas ei ole krüpteeritud (root_block_device, encrypted = true)"
+        [[ $(grep -Ec 'http_tokens *= *"required"' <<< "$code") -ge 2 ]] || fail "main.tf: metaandmed ilma tokenita lubatud (metadata_options, http_tokens = \"required\")"
+    fi
     pass "turvaskänn konveieris, kaks viga parandatud, erandid põhjendatud" ;;
 k06/logid)
-    need_files k06-aws/logid/klaster.txt k06-aws/logid/koristus.txt
-    n=$(grep -c '"status":"UP"' k06-aws/logid/klaster.txt || true)
+    need_files "$P6/logid/klaster.txt" "$P6/logid/koristus.txt"
+    n=$(grep -c '"status":"UP"' "$P6/logid/klaster.txt" || true)
     [[ "${n:-0}" -ge 2 ]] || fail "logid/klaster.txt: vaja tootmise ja staging'u /health vastust, kus status UP (osa 6)"
-    grep -q 'tasulisi jääke pole' k06-aws/logid/koristus.txt || fail "logid/koristus.txt: koristuse tulemus puudub (osa 10)"
+    grep -q 'tasulisi jääke pole' "$P6/logid/koristus.txt" || fail "logid/koristus.txt: koristuse tulemus puudub (osa 10)"
     pass "klaster töötas kahes keskkonnas, koristus tehtud" ;;
 k06/alus)
+    [[ "$PILV" == aws ]] || fail "boonus alus on ainult AWS-i variandis"
     need_files k06-aws/live/alus/terragrunt.hcl k06-aws/moodulid/alus/main.tf
     code=$(grep -hv '^\s*#' k06-aws/moodulid/alus/*.tf)
     grep -q 'aws_iam_openid_connect_provider' <<< "$code" || fail "alus: GitHubi OIDC provider puudub"
