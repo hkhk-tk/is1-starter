@@ -35,11 +35,21 @@ errors=0
 kontroll() {
     local kind="$1" what="$2" out
     shift 2
-    if ! out=$(gcloud "$@" --project "$PROJECT" --format="value(name)" 2> /dev/null); then
-        echo "VIGA  $what: päring kukkus (õigused või API pole lubatud)"
+    local err
+    err=$(mktemp)
+    if ! out=$(gcloud "$@" --project "$PROJECT" --format="value(name)" 2> "$err" < /dev/null); then
+        # Kui teenuse API pole projektis lubatud, ei saa seal ka ressursse olla.
+        if grep -Eqi "not enabled|has not been used|is disabled|SERVICE_DISABLED" "$err"; then
+            rm -f "$err"
+            echo "INFO  $what: API pole projektis lubatud, ressursse ei saa olla"
+            return 0
+        fi
+        rm -f "$err"
+        echo "VIGA  $what: päring kukkus (õigused või võrk)"
         errors=$((errors + 1))
         return
     fi
+    rm -f "$err"
     [[ -n "$out" ]] || return 0
     while IFS= read -r nimi; do
         echo "$kind  $what: $nimi"
